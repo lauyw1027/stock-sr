@@ -1162,6 +1162,19 @@ function newScanStats(): ScanStats {
   return { total: 0, errors: 0, tooFewBars: 0, noClose: 0, noSignal: 0, signal: 0, errorSamples: [] };
 }
 
+// Yahoo can append an in-progress/placeholder bar whose close (and sometimes high/low) is null.
+// Keep only complete bars so the latest bar used for close/high/low checks is always valid.
+function completeBars(quotes: any[] | undefined | null): any[] {
+  return (quotes ?? []).filter(
+    (q) =>
+      q &&
+      q.date != null &&
+      typeof q.high === "number" && Number.isFinite(q.high) &&
+      typeof q.low === "number" && Number.isFinite(q.low) &&
+      typeof q.close === "number" && Number.isFinite(q.close)
+  );
+}
+
 export function getUSStocks(): StockInfo[] {
   // If US_STOCKS has been populated from FMP/Wikipedia, use it
   // Otherwise fall back to EXPANDED_STOCKS
@@ -1380,14 +1393,15 @@ async function scanSingleStock(stock: StockInfo, stats?: ScanStats): Promise<ATH
       interval: "1d",
     });
 
-    const hist = chart?.quotes ?? [];
+    const rawQuotes = chart?.quotes ?? [];
+    const hist = completeBars(rawQuotes);
 
     if (stock.symbol === "ANT" || stock.symbol === "COST") {
       const last = hist[hist.length - 1];
-      console.log("[ATH-ATL][debug]", stock.symbol, { bars: hist.length, lastDate: last?.date, lastHigh: last?.high, lastClose: last?.close });
+      console.log("[ATH-ATL][debug]", stock.symbol, { rawBars: rawQuotes.length, completeBars: hist.length, lastDate: last?.date, lastHigh: last?.high, lastClose: last?.close });
     }
 
-    if (!hist || hist.length < 10) {
+    if (hist.length < 10) {
       if (stats) stats.tooFewBars++;
       return null;
     }
@@ -1624,9 +1638,9 @@ async function scanSingleStock52w(stock: StockInfo, stats?: ScanStats): Promise<
       interval: "1d",
     });
 
-    const hist = chart?.quotes ?? [];
+    const hist = completeBars(chart?.quotes);
 
-    if (!hist || hist.length < 50) {
+    if (hist.length < 50) {
       if (stats) stats.tooFewBars++;
       return null;
     }
