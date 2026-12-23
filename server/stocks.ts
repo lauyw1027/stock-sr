@@ -763,6 +763,27 @@ interface SECResponse {
   [key: string]: SECCompanyTicker | number | undefined;
 }
 
+// Stock list cache lifetime. Older caches are refetched from Wikipedia.
+const STOCK_LIST_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+// Safety net for index changes that are effective before Wikipedia is updated
+// (e.g. ANT joined the Nasdaq-100 on 2026-12-21). Always merged into the universe.
+const EXTRA_TICKERS: StockInfo[] = [
+  { symbol: "ANT", exchange: "NASDAQ", companyName: "Anthropic, PBC" },
+];
+
+function withExtraTickers(stocks: StockInfo[]): StockInfo[] {
+  const seen = new Set(stocks.map((s) => s.symbol));
+  const merged = [...stocks];
+  for (const extra of EXTRA_TICKERS) {
+    if (!seen.has(extra.symbol)) {
+      merged.push(extra);
+      seen.add(extra.symbol);
+    }
+  }
+  return merged;
+}
+
 /**
  * Fetch S&P 500 companies from Wikipedia
  */
@@ -804,6 +825,7 @@ async function fetchSP500FromWikipedia(): Promise<StockInfo[]> {
 
 /**
  * Fetch NASDAQ-100 companies from Wikipedia
+ * Finds the Ticker/Symbol and Company columns by header text instead of assuming column order.
  */
 async function fetchNASDAQ100FromWikipedia(): Promise<StockInfo[]> {
   const url = "https://en.wikipedia.org/wiki/NASDAQ-100";
@@ -816,32 +838,38 @@ async function fetchNASDAQ100FromWikipedia(): Promise<StockInfo[]> {
   const $ = cheerio.load(res.data);
   const stocks: StockInfo[] = [];
   
-  // NASDAQ-100 table structure varies, try multiple selectors
-  const rows = $(".wikitable tbody tr, . sortable tbody tr");
-  
-  $(rows).each((_, row) => {
-    const cells = $(row).find("td");
-    if (cells.length < 2) return;
-    
-    // First column is usually the ticker
-    const symbol = $(cells[0]).text().trim().replace(/\[.*?\]/g, "").replace(".", "-");
-    const name = $(cells[1])?.text().trim() || $(cells[0]).attr("title") || "";
-    
-    if (symbol && symbol.length <= 5 && /^[A-Z]+$/.test(symbol.replace(/-/g, ""))) {
-      stocks.push({
-        symbol: symbol.toUpperCase(),
-        exchange: "NASDAQ",
-        companyName: name || symbol,
-      });
-    }
+  $("table.wikitable").each((_, table) => {
+    const heads = $(table)
+      .find("tr")
+      .first()
+      .children("th, td")
+      .map((_, c) => $(c).text().trim().toLowerCase())
+      .get();
+    const tIdx = heads.findIndex((h) => h === "ticker" || h === "symbol");
+    const nIdx = heads.findIndex((h) => h === "company" || h === "name");
+    if (tIdx < 0) return;
+
+    $(table).find("tr").each((_, row) => {
+      const cells = $(row).children("td, th");
+      if (cells.length <= tIdx) return;
+
+      const symbol = $(cells[tIdx]).text().trim().replace(/\[.*?\]/g, "").replace(".", "-").toUpperCase();
+      const name = nIdx >= 0 && cells.length > nIdx ? $(cells[nIdx]).text().trim() : symbol;
+
+      if (/^[A-Z]{1,5}(-[A-Z])?$/.test(symbol)) {
+        stocks.push({
+          symbol,
+          exchange: "NASDAQ",
+          companyName: name || symbol,
+        });
+      }
+    });
   });
   
   if (stocks.length === 0) {
-    // 主要表格解析失敗時，改用SEC官方ticker清單做交叉驗證，
-    // 不再無條件把頁面上任何1-5字母的連結文字當成ticker
-    console.warn(`[StockList] NASDAQ-100 table parsing failed, page structure may have changed. Skipping unreliable link-scanning fallback.`);
-    console.warn(`[StockList] Will rely on cached data or SEC ticker list as fallback instead.`);
-    return []; // 直接回傳空陣列，讓上層的cache/SEC備援機制接手，不產生垃圾資料
+    // 主要表格解析失敗時，不產生垃圾資料，讓上層的cache/SEC/EXTRA_TICKERS備援機制接手
+    console.warn(`[StockList] NASDAQ-100 table parsing found 0 tickers, page structure may have changed.`);
+    return [];
   }
   
   console.log(`[StockList] Loaded ${stocks.length} NASDAQ-100 stocks from Wikipedia`);
@@ -911,7 +939,7 @@ async function fetchCombinedStockListFromWikipedia(): Promise<StockInfo[]> {
   ]);
   
   // Combine and deduplicate by symbol
-  const combined = [...sp500, ...nasdaq100, ...russell1000];
+  const combined = [...sp500, ...nasdaq100, ...russell1000, ...EXTRA_TICKERS];
   const seen = new Map<string, StockInfo>();
   
   for (const stock of combined) {
@@ -938,8 +966,9 @@ async function fetchCombinedStockListFromWikipedia(): Promise<StockInfo[]> {
   try {
     const secTickers = await fetchAllTickersFromSEC();
     const validSymbols = new Set(secTickers.map((s) => s.symbol));
+    const extraSymbols = new Set(EXTRA_TICKERS.map((s) => s.symbol));
     const beforeCount = result.length;
-    const validated = result.filter((s) => validSymbols.has(s.symbol));
+    const validated = result.filter((s) => validSymbols.has(s.symbol) || extraSymbols.has(s.symbol));
     const droppedCount = beforeCount - validated.length;
 
     if (droppedCount > 0) {
@@ -982,8 +1011,8 @@ async function fetchAllTickersFromSEC(): Promise<StockInfo[]> {
     const ticker = item.ticker?.trim().toUpperCase();
     const name = item.title?.trim();
     
-    // Filter: valid tickers are 1-5 letters, exclude special characters
-    if (ticker && name && ticker.length >= 1 && ticker.length <= 5 && /^[A-Z]+$/.test(ticker)) {
+    // Filter: valid tickers are 1-5 letters (optionally one hyphenated class suffix, e.g. BRK-B)
+    if (ticker && name && ticker.length >= 1 && ticker.length <= 7 && /^[A-Z]+(-[A-Z])?$/.test(ticker)) {
       stocks.push({
         symbol: ticker,
         exchange: "NASDAQ", // Default, will be corrected during scan if needed
@@ -1002,40 +1031,58 @@ async function fetchAllTickersFromSEC(): Promise<StockInfo[]> {
 
 /**
  * Fetch US stock list from Wikipedia (S&P 500 + NASDAQ-100 + Russell 1000)
- * Uses cached data if available
+ * Uses the file cache only while it is younger than STOCK_LIST_CACHE_TTL_MS;
+ * falls back to a stale cache if the fresh fetch fails. EXTRA_TICKERS are always merged in.
  */
 export async function fetchUSStockList(): Promise<StockInfo[]> {
   const cachePath = path.join(DATA_DIR, "combined-index-cache.json");
+  let staleStocks: StockInfo[] = [];
   
-  // Try to load from cache first
+  // Try to load from cache first, but only use it directly if it is fresh
   try {
     if (fs.existsSync(cachePath)) {
       const cached = JSON.parse(fs.readFileSync(cachePath, "utf-8"));
       if (cached.stocks && cached.stocks.length > 0) {
-        console.log(`[StockList] Loaded ${cached.stocks.length} stocks from cache`);
-        return cached.stocks;
+        const age = Date.now() - new Date(cached.updated).getTime();
+        if (Number.isFinite(age) && age < STOCK_LIST_CACHE_TTL_MS) {
+          console.log(`[StockList] Loaded ${cached.stocks.length} stocks from cache (${Math.round(age / 3600000)}h old)`);
+          return withExtraTickers(cached.stocks);
+        }
+        console.log(`[StockList] Cache expired or has no timestamp, refetching from Wikipedia`);
+        staleStocks = cached.stocks;
       }
     }
   } catch (e) {
     console.error("[StockList] Cache read failed:", e);
   }
   
-  // No cache, fetch fresh from Wikipedia
+  // Cache missing or expired, fetch fresh from Wikipedia
   try {
     const stocks = await fetchCombinedStockListFromWikipedia();
     
-    // Save to cache
-    try {
-      fs.writeFileSync(cachePath, JSON.stringify({ stocks, updated: new Date().toISOString() }));
-    } catch (e) {
-      console.error("[StockList] Cache write failed:", e);
+    if (stocks.length > 0) {
+      const merged = withExtraTickers(stocks);
+
+      // Save to cache
+      try {
+        fs.writeFileSync(cachePath, JSON.stringify({ stocks: merged, updated: new Date().toISOString() }));
+      } catch (e) {
+        console.error("[StockList] Cache write failed:", e);
+      }
+
+      return merged;
     }
-    
-    return stocks;
   } catch (e) {
     console.error("[StockList] Wikipedia fetch failed:", e);
-    return [];
   }
+
+  // Fresh fetch failed or came back empty: fall back to the stale cache
+  if (staleStocks.length > 0) {
+    console.warn(`[StockList] Using stale cache (${staleStocks.length} stocks) because the fresh fetch failed`);
+    return withExtraTickers(staleStocks);
+  }
+
+  return [];
 }
 
 // ============ End Stock List Fetching Functions ============
@@ -1123,78 +1170,6 @@ const EXPANDED_STOCKS: StockInfo[] = [
   { symbol: "T", exchange: "NYSE", companyName: "AT&T Inc." },
   { symbol: "VZ", exchange: "NYSE", companyName: "Verizon Communications" },
   { symbol: "TMUS", exchange: "NASDAQ", companyName: "T-Mobile US" },
-  { symbol: "MSFT", exchange: "NASDAQ", companyName: "Microsoft Corporation" },
-  { symbol: "GOOGL", exchange: "NASDAQ", companyName: "Alphabet Inc." },
-  { symbol: "GOOG", exchange: "NASDAQ", companyName: "Alphabet Inc. Class C" },
-  { symbol: "AMZN", exchange: "NASDAQ", companyName: "Amazon.com Inc." },
-  { symbol: "NVDA", exchange: "NASDAQ", companyName: "NVIDIA Corporation" },
-  { symbol: "META", exchange: "NASDAQ", companyName: "Meta Platforms Inc." },
-  { symbol: "TSLA", exchange: "NASDAQ", companyName: "Tesla Inc." },
-  { symbol: "AVGO", exchange: "NASDAQ", companyName: "Broadcom Inc." },
-  { symbol: "COST", exchange: "NASDAQ", companyName: "Costco Wholesale" },
-  { symbol: "NFLX", exchange: "NASDAQ", companyName: "Netflix Inc." },
-  { symbol: "AMD", exchange: "NASDAQ", companyName: "Advanced Micro Devices" },
-  { symbol: "INTC", exchange: "NASDAQ", companyName: "Intel Corporation" },
-  { symbol: "CRM", exchange: "NASDAQ", companyName: "Salesforce Inc." },
-  { symbol: "ADBE", exchange: "NASDAQ", companyName: "Adobe Inc." },
-  { symbol: "PEP", exchange: "NASDAQ", companyName: "PepsiCo Inc." },
-  { symbol: "QCOM", exchange: "NASDAQ", companyName: "QUALCOMM Inc." },
-  { symbol: "TXN", exchange: "NASDAQ", companyName: "Texas Instruments" },
-  { symbol: "BKNG", exchange: "NASDAQ", companyName: "Booking Holdings" },
-  { symbol: "AMAT", exchange: "NASDAQ", companyName: "Applied Materials" },
-  { symbol: "INTU", exchange: "NASDAQ", companyName: "Intuit Inc." },
-  { symbol: "AMZN", exchange: "NASDAQ", companyName: "Amazon.com Inc." },
-  { symbol: "NOW", exchange: "NASDAQ", companyName: "ServiceNow Inc." },
-  { symbol: "SNOW", exchange: "NASDAQ", companyName: "Snowflake Inc." },
-  { symbol: "PANW", exchange: "NASDAQ", companyName: "Palo Alto Networks" },
-  { symbol: "CRWD", exchange: "NASDAQ", companyName: "CrowdStrike Holdings" },
-  { symbol: "DDOG", exchange: "NASDAQ", companyName: "Datadog Inc." },
-  { symbol: "NET", exchange: "NASDAQ", companyName: "Cloudflare Inc." },
-  { symbol: "XYZ", exchange: "NYSE", companyName: "Block Inc." },
-  { symbol: "SHOP", exchange: "NASDAQ", companyName: "Shopify Inc." },
-  { symbol: "ROKU", exchange: "NASDAQ", companyName: "Roku Inc." },
-  { symbol: "ZM", exchange: "NASDAQ", companyName: "Zoom Video Communications" },
-  { symbol: "DOCU", exchange: "NASDAQ", companyName: "DocuSign Inc." },
-  { symbol: "UBER", exchange: "NASDAQ", companyName: "Uber Technologies" },
-  { symbol: "LYFT", exchange: "NASDAQ", companyName: "Lyft Inc." },
-  { symbol: "DASH", exchange: "NASDAQ", companyName: "DoorDash Inc." },
-  { symbol: "ABNB", exchange: "NASDAQ", companyName: "Airbnb Inc." },
-  { symbol: "PINS", exchange: "NASDAQ", companyName: "Pinterest Inc." },
-  { symbol: "SNAP", exchange: "NASDAQ", companyName: "Snap Inc." },
-  { symbol: "TWLO", exchange: "NASDAQ", companyName: "Twilio Inc." },
-  { symbol: "TEAM", exchange: "NASDAQ", companyName: "Atlassian Corporation" },
-  { symbol: "WDAY", exchange: "NASDAQ", companyName: "Workday Inc." },
-  { symbol: "OKTA", exchange: "NASDAQ", companyName: "Okta Inc." },
-  { symbol: "ZS", exchange: "NASDAQ", companyName: "Zscaler Inc." },
-  { symbol: "MDB", exchange: "NASDAQ", companyName: "MongoDB Inc." },
-  { symbol: "FTNT", exchange: "NASDAQ", companyName: "Fortinet Inc." },
-  { symbol: "CDW", exchange: "NASDAQ", companyName: "CDW Corporation" },
-  { symbol: "CTSH", exchange: "NASDAQ", companyName: "Cognizant Technology Solutions" },
-  { symbol: "INFY", exchange: "NASDAQ", companyName: "Infosys Ltd." },
-  { symbol: "ADP", exchange: "NASDAQ", companyName: "Automatic Data Processing" },
-  { symbol: "ISRG", exchange: "NASDAQ", companyName: "Intuitive Surgical" },
-  { symbol: "REGN", exchange: "NASDAQ", companyName: "Regeneron Pharmaceuticals" },
-  { symbol: "VRTX", exchange: "NASDAQ", companyName: "Vertex Pharmaceuticals" },
-  { symbol: "GILD", exchange: "NASDAQ", companyName: "Gilead Sciences" },
-  { symbol: "ILMN", exchange: "NASDAQ", companyName: "Illumina Inc." },
-  { symbol: "MRNA", exchange: "NASDAQ", companyName: "Moderna Inc." },
-  { symbol: "BIIB", exchange: "NASDAQ", companyName: "Biogen Inc." },
-  { symbol: "EXAS", exchange: "NASDAQ", companyName: "Exact Sciences Corporation" },
-  { symbol: "ALGN", exchange: "NASDAQ", companyName: "Align Technology" },
-  { symbol: "IDXX", exchange: "NASDAQ", companyName: "IDEXX Laboratories" },
-  { symbol: "CTAS", exchange: "NASDAQ", companyName: "Cintas Corporation" },
-  { symbol: "ODFL", exchange: "NASDAQ", companyName: "Old Dominion Freight Line" },
-  { symbol: "PAYX", exchange: "NASDAQ", companyName: "Paychex Inc." },
-  { symbol: "FAST", exchange: "NASDAQ", companyName: "Fastenal Company" },
-  { symbol: "ROST", exchange: "NASDAQ", companyName: "Ross Stores" },
-  { symbol: "DLTR", exchange: "NASDAQ", companyName: "Dollar Tree Inc." },
-  { symbol: "COST", exchange: "NASDAQ", companyName: "Costco Wholesale" },
-  { symbol: "ORLY", exchange: "NASDAQ", companyName: "O'Reilly Automotive" },
-  { symbol: "ULTA", exchange: "NASDAQ", companyName: "Ulta Beauty Inc." },
-  { symbol: "CMCSA", exchange: "NASDAQ", companyName: "Comcast Corporation" },
-  { symbol: "T", exchange: "NYSE", companyName: "AT&T Inc." },
-  { symbol: "VZ", exchange: "NYSE", companyName: "Verizon Communications" },
-  { symbol: "TMUS", exchange: "NASDAQ", companyName: "T-Mobile US" },
   // NYSE 藍籌股
   { symbol: "JPM", exchange: "NYSE", companyName: "JPMorgan Chase & Co." },
   { symbol: "V", exchange: "NYSE", companyName: "Visa Inc." },
@@ -1224,7 +1199,6 @@ const EXPANDED_STOCKS: StockInfo[] = [
   { symbol: "WFC", exchange: "NYSE", companyName: "Wells Fargo" },
   { symbol: "BLK", exchange: "NYSE", companyName: "BlackRock Inc." },
   { symbol: "SCHW", exchange: "NYSE", companyName: "Charles Schwab" },
-  { symbol: "AXP", exchange: "NYSE", companyName: "American Express" },
   { symbol: "SPGI", exchange: "NYSE", companyName: "S&P Global" },
   { symbol: "MCO", exchange: "NYSE", companyName: "Moody's Corporation" },
   { symbol: "BA", exchange: "NYSE", companyName: "Boeing Company" },
@@ -1370,23 +1344,49 @@ export async function auditStaleTickers(): Promise<{ stale: StockInfo[]; valid: 
   return { stale, valid };
 }
 
+let stockListRefreshTimerStarted = false;
+
+/**
+ * Re-fetch the stock universe once per cache lifetime so a long-running server
+ * picks up index changes without a restart.
+ */
+function scheduleStockListRefresh(): void {
+  if (stockListRefreshTimerStarted) return;
+  stockListRefreshTimerStarted = true;
+  const timer = setInterval(() => {
+    initializeStockList(true).catch((e) => console.error("[StockList] Scheduled refresh failed:", e));
+  }, STOCK_LIST_CACHE_TTL_MS);
+  if (typeof (timer as any).unref === "function") {
+    (timer as any).unref();
+  }
+}
+
 /**
  * Initialize stock list from FMP or Wikipedia on server startup
+ * Pass force = true to re-fetch even if the list is already populated.
  */
-export async function initializeStockList(): Promise<void> {
-  if (US_STOCKS.length > 0) {
+export async function initializeStockList(force = false): Promise<void> {
+  if (!force && US_STOCKS.length > 0) {
     console.log(`[StockList] Already initialized with ${US_STOCKS.length} stocks`);
     return;
   }
 
   try {
     const stocks = await fetchUSStockList();
-    US_STOCKS = stocks.length > 0 ? stocks : EXPANDED_STOCKS;
+    if (stocks.length > 0) {
+      US_STOCKS = stocks;
+    } else if (US_STOCKS.length === 0) {
+      US_STOCKS = EXPANDED_STOCKS;
+    }
     console.log(`[StockList] Initialized with ${US_STOCKS.length} stocks from FMP/Wikipedia`);
   } catch (e) {
     console.error("[StockList] Failed to fetch stock list, using fallback:", e);
-    US_STOCKS = EXPANDED_STOCKS;
+    if (US_STOCKS.length === 0) {
+      US_STOCKS = EXPANDED_STOCKS;
+    }
   }
+
+  scheduleStockListRefresh();
 }
 
 // Track if initial cache warming is complete
