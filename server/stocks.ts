@@ -765,6 +765,12 @@ interface SECResponse {
 
 // Stock list cache lifetime. Older caches are refetched from Wikipedia.
 const STOCK_LIST_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const STOCK_LIST_CACHE_FILE = "combined-index-cache.json";
+
+interface StockListCache {
+  stocks: StockInfo[];
+  updated: string;
+}
 
 // Safety net for index changes that are effective before Wikipedia is updated
 // (e.g. ANT joined the Nasdaq-100 on 2026-12-21). Always merged into the universe.
@@ -782,6 +788,54 @@ function withExtraTickers(stocks: StockInfo[]): StockInfo[] {
     }
   }
   return merged;
+}
+
+/**
+ * Read the stock list cache from /tmp and the deployed data dir, returning the newest valid one.
+ * On Vercel the deployed data dir is read-only, so a refreshed cache can only live in /tmp.
+ */
+function readStockListCache(): StockListCache | null {
+  let best: StockListCache | null = null;
+  let bestTime = -Infinity;
+
+  for (const dir of ["/tmp", DATA_DIR]) {
+    try {
+      const cachePath = path.join(dir, STOCK_LIST_CACHE_FILE);
+      if (!fs.existsSync(cachePath)) continue;
+
+      const cached = JSON.parse(fs.readFileSync(cachePath, "utf-8"));
+      if (!cached.stocks || cached.stocks.length === 0) continue;
+
+      const parsedTime = new Date(cached.updated).getTime();
+      const time = Number.isFinite(parsedTime) ? parsedTime : 0;
+      if (!best || time > bestTime) {
+        best = { stocks: cached.stocks, updated: cached.updated };
+        bestTime = time;
+      }
+    } catch (e) {
+      console.error(`[StockList] Cache read failed in ${dir}:`, e);
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Write the stock list cache to the data dir, falling back to /tmp when it is read-only.
+ */
+function writeStockListCache(stocks: StockInfo[]): void {
+  const payload = JSON.stringify({ stocks, updated: new Date().toISOString() });
+  const dirs = DATA_DIR === "/tmp" ? ["/tmp"] : [DATA_DIR, "/tmp"];
+
+  for (const dir of dirs) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, STOCK_LIST_CACHE_FILE), payload);
+      return;
+    } catch (e: any) {
+      console.warn(`[StockList] Cache write to ${dir} failed: ${e?.code ?? e}`);
+    }
+  }
 }
 
 /**
@@ -825,10 +879,11 @@ async function fetchSP500FromWikipedia(): Promise<StockInfo[]> {
 
 /**
  * Fetch NASDAQ-100 companies from Wikipedia
+ * The constituents table lives on the "List of Nasdaq-100 companies" page (not the main Nasdaq-100 article).
  * Finds the Ticker/Symbol and Company columns by header text instead of assuming column order.
  */
 async function fetchNASDAQ100FromWikipedia(): Promise<StockInfo[]> {
-  const url = "https://en.wikipedia.org/wiki/NASDAQ-100";
+  const url = "https://en.wikipedia.org/wiki/List_of_Nasdaq-100_companies";
   const res = await axios.get(url, {
     headers: {
       "User-Agent": "StockSR-App/1.0 (https://stocksr.online; contact@stocksr.online)",
@@ -878,11 +933,11 @@ async function fetchNASDAQ100FromWikipedia(): Promise<StockInfo[]> {
 
 /**
  * Fetch Russell 1000 companies from Wikipedia
- * Source: https://en.wikipedia.org/wiki/Russell_1000_Index
+ * Source: https://en.wikipedia.org/wiki/List_of_Russell_1000_companies
  * Note: Russell 1000 is market-cap weighted, includes growth stocks without盈利門檻 (no GAAP profit requirement)
  */
 async function fetchRussell1000FromWikipedia(): Promise<StockInfo[]> {
-  const url = "https://en.wikipedia.org/wiki/Russell_1000_Index";
+  const url = "https://en.wikipedia.org/wiki/List_of_Russell_1000_companies";
   const res = await axios.get(url, {
     headers: {
       "User-Agent": "StockSR-App/1.0 (https://stocksr.online; contact@stocksr.online)",
@@ -1035,25 +1090,18 @@ async function fetchAllTickersFromSEC(): Promise<StockInfo[]> {
  * falls back to a stale cache if the fresh fetch fails. EXTRA_TICKERS are always merged in.
  */
 export async function fetchUSStockList(): Promise<StockInfo[]> {
-  const cachePath = path.join(DATA_DIR, "combined-index-cache.json");
   let staleStocks: StockInfo[] = [];
   
   // Try to load from cache first, but only use it directly if it is fresh
-  try {
-    if (fs.existsSync(cachePath)) {
-      const cached = JSON.parse(fs.readFileSync(cachePath, "utf-8"));
-      if (cached.stocks && cached.stocks.length > 0) {
-        const age = Date.now() - new Date(cached.updated).getTime();
-        if (Number.isFinite(age) && age < STOCK_LIST_CACHE_TTL_MS) {
-          console.log(`[StockList] Loaded ${cached.stocks.length} stocks from cache (${Math.round(age / 3600000)}h old)`);
-          return withExtraTickers(cached.stocks);
-        }
-        console.log(`[StockList] Cache expired or has no timestamp, refetching from Wikipedia`);
-        staleStocks = cached.stocks;
-      }
+  const cached = readStockListCache();
+  if (cached) {
+    const age = Date.now() - new Date(cached.updated).getTime();
+    if (Number.isFinite(age) && age < STOCK_LIST_CACHE_TTL_MS) {
+      console.log(`[StockList] Loaded ${cached.stocks.length} stocks from cache (${Math.round(age / 3600000)}h old)`);
+      return withExtraTickers(cached.stocks);
     }
-  } catch (e) {
-    console.error("[StockList] Cache read failed:", e);
+    console.log(`[StockList] Cache expired or has no timestamp, refetching from Wikipedia`);
+    staleStocks = cached.stocks;
   }
   
   // Cache missing or expired, fetch fresh from Wikipedia
@@ -1062,14 +1110,7 @@ export async function fetchUSStockList(): Promise<StockInfo[]> {
     
     if (stocks.length > 0) {
       const merged = withExtraTickers(stocks);
-
-      // Save to cache
-      try {
-        fs.writeFileSync(cachePath, JSON.stringify({ stocks: merged, updated: new Date().toISOString() }));
-      } catch (e) {
-        console.error("[StockList] Cache write failed:", e);
-      }
-
+      writeStockListCache(merged);
       return merged;
     }
   } catch (e) {
@@ -1315,15 +1356,10 @@ export async function auditStaleTickers(): Promise<{ stale: StockInfo[]; valid: 
   } catch (e) {
     console.error("[Audit] Failed to fetch live stock list:", e);
     // Fallback: try cached data
-    const cachePath = path.join(DATA_DIR, "combined-index-cache.json");
-    if (fs.existsSync(cachePath)) {
-      try {
-        const cached = JSON.parse(fs.readFileSync(cachePath, "utf-8"));
-        liveStocks = cached.stocks || [];
-        console.log("[Audit] Using cached data for audit");
-      } catch (e2) {
-        console.error("[Audit] Failed to read cache:", e2);
-      }
+    const cached = readStockListCache();
+    if (cached) {
+      liveStocks = cached.stocks || [];
+      console.log("[Audit] Using cached data for audit");
     }
   }
   
