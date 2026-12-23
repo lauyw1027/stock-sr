@@ -1162,17 +1162,21 @@ function newScanStats(): ScanStats {
   return { total: 0, errors: 0, tooFewBars: 0, noClose: 0, noSignal: 0, signal: 0, errorSamples: [] };
 }
 
-// Yahoo can append an in-progress/placeholder bar whose close (and sometimes high/low) is null.
-// Keep only complete bars so the latest bar used for close/high/low checks is always valid.
-function completeBars(quotes: any[] | undefined | null): any[] {
+// Yahoo can return a latest bar that has high/low but a null close (e.g. 2026-12-22 for most symbols).
+// usableBars keeps every bar with a valid high/low so the latest session still counts toward ATH/ATL extremes.
+// hasClose is used separately to pick the last bar with a real close for price, change and volume.
+function usableBars(quotes: any[] | undefined | null): any[] {
   return (quotes ?? []).filter(
     (q) =>
       q &&
       q.date != null &&
       typeof q.high === "number" && Number.isFinite(q.high) &&
-      typeof q.low === "number" && Number.isFinite(q.low) &&
-      typeof q.close === "number" && Number.isFinite(q.close)
+      typeof q.low === "number" && Number.isFinite(q.low)
   );
+}
+
+function hasClose(q: any): boolean {
+  return typeof q?.close === "number" && Number.isFinite(q.close);
 }
 
 export function getUSStocks(): StockInfo[] {
@@ -1394,11 +1398,15 @@ async function scanSingleStock(stock: StockInfo, stats?: ScanStats): Promise<ATH
     });
 
     const rawQuotes = chart?.quotes ?? [];
-    const hist = completeBars(rawQuotes);
+    const hist = usableBars(rawQuotes);
 
-    if (stock.symbol === "ANT" || stock.symbol === "COST") {
-      const last = hist[hist.length - 1];
-      console.log("[ATH-ATL][debug]", stock.symbol, { rawBars: rawQuotes.length, completeBars: hist.length, lastDate: last?.date, lastHigh: last?.high, lastClose: last?.close });
+    if (stock.symbol === "ANT" || stock.symbol === "COST" || stock.symbol === "WELL") {
+      const rawLast = rawQuotes[rawQuotes.length - 1];
+      console.log("[ATH-ATL][debug]", stock.symbol, {
+        rawBars: rawQuotes.length,
+        usableBars: hist.length,
+        rawLast: rawLast ? { date: rawLast.date, open: rawLast.open, high: rawLast.high, low: rawLast.low, close: rawLast.close, volume: rawLast.volume } : null,
+      });
     }
 
     if (hist.length < 10) {
@@ -1409,10 +1417,10 @@ async function scanSingleStock(stock: StockInfo, stats?: ScanStats): Promise<ATH
     // 依日期排序
     hist.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
-    // 取得最近 30 天的數據 (擴大範圍以找到更多 ATH/ATL)
-    const recentDays = hist.slice(-30);
-    const latestData = hist[hist.length - 1];
-    const previousData = hist.length >= 2 ? hist[hist.length - 2] : null;
+    // Price, change and volume come from the latest bars that have a real close
+    const closedBars = hist.filter(hasClose);
+    const latestData = closedBars[closedBars.length - 1];
+    const previousData = closedBars.length >= 2 ? closedBars[closedBars.length - 2] : null;
 
     if (!latestData || !latestData.close) {
       if (stats) stats.noClose++;
@@ -1638,7 +1646,7 @@ async function scanSingleStock52w(stock: StockInfo, stats?: ScanStats): Promise<
       interval: "1d",
     });
 
-    const hist = completeBars(chart?.quotes);
+    const hist = usableBars(chart?.quotes);
 
     if (hist.length < 50) {
       if (stats) stats.tooFewBars++;
@@ -1655,8 +1663,10 @@ async function scanSingleStock52w(stock: StockInfo, stats?: ScanStats): Promise<
       return null;
     }
 
-    const latestData = hist[hist.length - 1];
-    const previousData = hist.length >= 2 ? hist[hist.length - 2] : null;
+    // Price, change and volume come from the latest bars that have a real close
+    const closedBars = hist.filter(hasClose);
+    const latestData = closedBars[closedBars.length - 1];
+    const previousData = closedBars.length >= 2 ? closedBars[closedBars.length - 2] : null;
 
     if (!latestData || !latestData.close) {
       if (stats) stats.noClose++;
