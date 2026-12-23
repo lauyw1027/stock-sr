@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import axios from "axios";
 import * as cheerio from "cheerio";
+import { EXPANDED_STOCKS } from "./stockList.data";
 
 // Prefer the deployed data directory when it exists, otherwise fall back to /tmp.
 // This keeps Vercel using the same cache files that ship with the deployment.
@@ -821,21 +822,25 @@ function readStockListCache(): StockListCache | null {
 }
 
 /**
- * Write the stock list cache to the data dir, falling back to /tmp when it is read-only.
+ * Write any JSON cache file to the data dir, falling back to /tmp when it is read-only (Vercel).
  */
-function writeStockListCache(stocks: StockInfo[]): void {
-  const payload = JSON.stringify({ stocks, updated: new Date().toISOString() });
+function writeJsonCache(fileName: string, data: unknown, pretty = false): void {
+  const payload = pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data);
   const dirs = DATA_DIR === "/tmp" ? ["/tmp"] : [DATA_DIR, "/tmp"];
 
   for (const dir of dirs) {
     try {
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, STOCK_LIST_CACHE_FILE), payload);
+      fs.writeFileSync(path.join(dir, fileName), payload);
       return;
     } catch (e: any) {
-      console.warn(`[StockList] Cache write to ${dir} failed: ${e?.code ?? e}`);
+      console.warn(`[Cache] Write ${fileName} to ${dir} failed: ${e?.code ?? e}`);
     }
   }
+}
+
+function writeStockListCache(stocks: StockInfo[]): void {
+  writeJsonCache(STOCK_LIST_CACHE_FILE, { stocks, updated: new Date().toISOString() });
 }
 
 /**
@@ -879,11 +884,12 @@ async function fetchSP500FromWikipedia(): Promise<StockInfo[]> {
 
 /**
  * Fetch NASDAQ-100 companies from Wikipedia
- * The constituents table lives on the "List of Nasdaq-100 companies" page (not the main Nasdaq-100 article).
+ * The constituents table lives on the "List of NASDAQ-100 companies" page (not the main Nasdaq-100 article).
+ * The page title is case-sensitive: List_of_NASDAQ-100_companies (all caps) exists, List_of_Nasdaq-100_companies 404s.
  * Finds the Ticker/Symbol and Company columns by header text instead of assuming column order.
  */
 async function fetchNASDAQ100FromWikipedia(): Promise<StockInfo[]> {
-  const url = "https://en.wikipedia.org/wiki/List_of_Nasdaq-100_companies";
+  const url = "https://en.wikipedia.org/wiki/List_of_NASDAQ-100_companies";
   const res = await axios.get(url, {
     headers: {
       "User-Agent": "StockSR-App/1.0 (https://stocksr.online; contact@stocksr.online)",
@@ -984,11 +990,11 @@ async function fetchCombinedStockListFromWikipedia(): Promise<StockInfo[]> {
       return [] as StockInfo[];
     }),
     fetchNASDAQ100FromWikipedia().catch(e => {
-      console.error("[StockList] NASDAQ-100 fetch failed:", e);
+      console.error("[StockList] NASDAQ-100 fetch failed:", e?.message ?? e);
       return [] as StockInfo[];
     }),
     fetchRussell1000FromWikipedia().catch(e => {
-      console.error("[StockList] Russell 1000 fetch failed:", e);
+      console.error("[StockList] Russell 1000 fetch failed:", e?.message ?? e);
       return [] as StockInfo[];
     }),
   ]);
@@ -1136,195 +1142,25 @@ const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes cache
 // 從 API 獲取股票清單或使用備用清單
 let US_STOCKS: StockInfo[] = [];
 
-// S&P 500 完整列表
-const EXPANDED_STOCKS: StockInfo[] = [
-  // NASDAQ - 科技股
-  { symbol: "AAPL", exchange: "NASDAQ", companyName: "Apple Inc." },
-  { symbol: "MSFT", exchange: "NASDAQ", companyName: "Microsoft Corporation" },
-  { symbol: "GOOGL", exchange: "NASDAQ", companyName: "Alphabet Inc." },
-  { symbol: "GOOG", exchange: "NASDAQ", companyName: "Alphabet Inc. Class C" },
-  { symbol: "AMZN", exchange: "NASDAQ", companyName: "Amazon.com Inc." },
-  { symbol: "NVDA", exchange: "NASDAQ", companyName: "NVIDIA Corporation" },
-  { symbol: "META", exchange: "NASDAQ", companyName: "Meta Platforms Inc." },
-  { symbol: "TSLA", exchange: "NASDAQ", companyName: "Tesla Inc." },
-  { symbol: "AVGO", exchange: "NASDAQ", companyName: "Broadcom Inc." },
-  { symbol: "COST", exchange: "NASDAQ", companyName: "Costco Wholesale" },
-  { symbol: "NFLX", exchange: "NASDAQ", companyName: "Netflix Inc." },
-  { symbol: "AMD", exchange: "NASDAQ", companyName: "Advanced Micro Devices" },
-  { symbol: "INTC", exchange: "NASDAQ", companyName: "Intel Corporation" },
-  { symbol: "CRM", exchange: "NASDAQ", companyName: "Salesforce Inc." },
-  { symbol: "ADBE", exchange: "NASDAQ", companyName: "Adobe Inc." },
-  { symbol: "PEP", exchange: "NASDAQ", companyName: "PepsiCo Inc." },
-  { symbol: "QCOM", exchange: "NASDAQ", companyName: "QUALCOMM Inc." },
-  { symbol: "TXN", exchange: "NASDAQ", companyName: "Texas Instruments" },
-  { symbol: "BKNG", exchange: "NASDAQ", companyName: "Booking Holdings" },
-  { symbol: "AMAT", exchange: "NASDAQ", companyName: "Applied Materials" },
-  { symbol: "INTU", exchange: "NASDAQ", companyName: "Intuit Inc." },
-  { symbol: "AMZN", exchange: "NASDAQ", companyName: "Amazon.com Inc." },
-  { symbol: "NOW", exchange: "NASDAQ", companyName: "ServiceNow Inc." },
-  { symbol: "SNOW", exchange: "NASDAQ", companyName: "Snowflake Inc." },
-  { symbol: "PANW", exchange: "NASDAQ", companyName: "Palo Alto Networks" },
-  { symbol: "CRWD", exchange: "NASDAQ", companyName: "CrowdStrike Holdings" },
-  { symbol: "DDOG", exchange: "NASDAQ", companyName: "Datadog Inc." },
-  { symbol: "NET", exchange: "NASDAQ", companyName: "Cloudflare Inc." },
-  { symbol: "XYZ", exchange: "NYSE", companyName: "Block Inc." },
-  { symbol: "SHOP", exchange: "NASDAQ", companyName: "Shopify Inc." },
-  { symbol: "ROKU", exchange: "NASDAQ", companyName: "Roku Inc." },
-  { symbol: "ZM", exchange: "NASDAQ", companyName: "Zoom Video Communications" },
-  { symbol: "DOCU", exchange: "NASDAQ", companyName: "DocuSign Inc." },
-  { symbol: "UBER", exchange: "NASDAQ", companyName: "Uber Technologies" },
-  { symbol: "LYFT", exchange: "NASDAQ", companyName: "Lyft Inc." },
-  { symbol: "DASH", exchange: "NASDAQ", companyName: "DoorDash Inc." },
-  { symbol: "ABNB", exchange: "NASDAQ", companyName: "Airbnb Inc." },
-  { symbol: "PINS", exchange: "NASDAQ", companyName: "Pinterest Inc." },
-  { symbol: "SNAP", exchange: "NASDAQ", companyName: "Snap Inc." },
-  { symbol: "TWLO", exchange: "NASDAQ", companyName: "Twilio Inc." },
-  { symbol: "TEAM", exchange: "NASDAQ", companyName: "Atlassian Corporation" },
-  { symbol: "WDAY", exchange: "NASDAQ", companyName: "Workday Inc." },
-  { symbol: "OKTA", exchange: "NASDAQ", companyName: "Okta Inc." },
-  { symbol: "ZS", exchange: "NASDAQ", companyName: "Zscaler Inc." },
-  { symbol: "MDB", exchange: "NASDAQ", companyName: "MongoDB Inc." },
-  { symbol: "FTNT", exchange: "NASDAQ", companyName: "Fortinet Inc." },
-  { symbol: "CDW", exchange: "NASDAQ", companyName: "CDW Corporation" },
-  { symbol: "CTSH", exchange: "NASDAQ", companyName: "Cognizant Technology Solutions" },
-  { symbol: "INFY", exchange: "NASDAQ", companyName: "Infosys Ltd." },
-  { symbol: "ADP", exchange: "NASDAQ", companyName: "Automatic Data Processing" },
-  { symbol: "ISRG", exchange: "NASDAQ", companyName: "Intuitive Surgical" },
-  { symbol: "REGN", exchange: "NASDAQ", companyName: "Regeneron Pharmaceuticals" },
-  { symbol: "VRTX", exchange: "NASDAQ", companyName: "Vertex Pharmaceuticals" },
-  { symbol: "GILD", exchange: "NASDAQ", companyName: "Gilead Sciences" },
-  { symbol: "ILMN", exchange: "NASDAQ", companyName: "Illumina Inc." },
-  { symbol: "MRNA", exchange: "NASDAQ", companyName: "Moderna Inc." },
-  { symbol: "BIIB", exchange: "NASDAQ", companyName: "Biogen Inc." },
-  { symbol: "EXAS", exchange: "NASDAQ", companyName: "Exact Sciences Corporation" },
-  { symbol: "ALGN", exchange: "NASDAQ", companyName: "Align Technology" },
-  { symbol: "IDXX", exchange: "NASDAQ", companyName: "IDEXX Laboratories" },
-  { symbol: "CTAS", exchange: "NASDAQ", companyName: "Cintas Corporation" },
-  { symbol: "ODFL", exchange: "NASDAQ", companyName: "Old Dominion Freight Line" },
-  { symbol: "PAYX", exchange: "NASDAQ", companyName: "Paychex Inc." },
-  { symbol: "FAST", exchange: "NASDAQ", companyName: "Fastenal Company" },
-  { symbol: "ROST", exchange: "NASDAQ", companyName: "Ross Stores" },
-  { symbol: "DLTR", exchange: "NASDAQ", companyName: "Dollar Tree Inc." },
-  { symbol: "ORLY", exchange: "NASDAQ", companyName: "O'Reilly Automotive" },
-  { symbol: "ULTA", exchange: "NASDAQ", companyName: "Ulta Beauty Inc." },
-  { symbol: "CMCSA", exchange: "NASDAQ", companyName: "Comcast Corporation" },
-  { symbol: "T", exchange: "NYSE", companyName: "AT&T Inc." },
-  { symbol: "VZ", exchange: "NYSE", companyName: "Verizon Communications" },
-  { symbol: "TMUS", exchange: "NASDAQ", companyName: "T-Mobile US" },
-  // NYSE 藍籌股
-  { symbol: "JPM", exchange: "NYSE", companyName: "JPMorgan Chase & Co." },
-  { symbol: "V", exchange: "NYSE", companyName: "Visa Inc." },
-  { symbol: "JNJ", exchange: "NYSE", companyName: "Johnson & Johnson" },
-  { symbol: "WMT", exchange: "NYSE", companyName: "Walmart Inc." },
-  { symbol: "PG", exchange: "NYSE", companyName: "Procter & Gamble" },
-  { symbol: "UNH", exchange: "NYSE", companyName: "UnitedHealth Group" },
-  { symbol: "HD", exchange: "NYSE", companyName: "Home Depot Inc." },
-  { symbol: "MA", exchange: "NYSE", companyName: "Mastercard Inc." },
-  { symbol: "DIS", exchange: "NYSE", companyName: "Walt Disney Company" },
-  { symbol: "BAC", exchange: "NYSE", companyName: "Bank of America" },
-  { symbol: "XOM", exchange: "NYSE", companyName: "Exxon Mobil Corporation" },
-  { symbol: "KO", exchange: "NYSE", companyName: "Coca-Cola Company" },
-  { symbol: "PFE", exchange: "NYSE", companyName: "Pfizer Inc." },
-  { symbol: "CVX", exchange: "NYSE", companyName: "Chevron Corporation" },
-  { symbol: "ABBV", exchange: "NYSE", companyName: "AbbVie Inc." },
-  { symbol: "MRK", exchange: "NYSE", companyName: "Merck & Co." },
-  { symbol: "LLY", exchange: "NYSE", companyName: "Eli Lilly and Company" },
-  { symbol: "TMO", exchange: "NYSE", companyName: "Thermo Fisher Scientific" },
-  { symbol: "ORCL", exchange: "NYSE", companyName: "Oracle Corporation" },
-  { symbol: "ACN", exchange: "NYSE", companyName: "Accenture plc" },
-  { symbol: "IBM", exchange: "NYSE", companyName: "IBM Corporation" },
-  { symbol: "AXP", exchange: "NYSE", companyName: "American Express" },
-  { symbol: "GS", exchange: "NYSE", companyName: "Goldman Sachs" },
-  { symbol: "MS", exchange: "NYSE", companyName: "Morgan Stanley" },
-  { symbol: "C", exchange: "NYSE", companyName: "Citigroup Inc." },
-  { symbol: "WFC", exchange: "NYSE", companyName: "Wells Fargo" },
-  { symbol: "BLK", exchange: "NYSE", companyName: "BlackRock Inc." },
-  { symbol: "SCHW", exchange: "NYSE", companyName: "Charles Schwab" },
-  { symbol: "SPGI", exchange: "NYSE", companyName: "S&P Global" },
-  { symbol: "MCO", exchange: "NYSE", companyName: "Moody's Corporation" },
-  { symbol: "BA", exchange: "NYSE", companyName: "Boeing Company" },
-  { symbol: "CAT", exchange: "NYSE", companyName: "Caterpillar Inc." },
-  { symbol: "GE", exchange: "NYSE", companyName: "General Electric" },
-  { symbol: "HON", exchange: "NASDAQ", companyName: "Honeywell International" },
-  { symbol: "UPS", exchange: "NYSE", companyName: "United Parcel Service" },
-  { symbol: "LMT", exchange: "NYSE", companyName: "Lockheed Martin" },
-  { symbol: "RTX", exchange: "NYSE", companyName: "RTX Corporation" },
-  { symbol: "NOC", exchange: "NYSE", companyName: "Northrop Grumman" },
-  { symbol: "DE", exchange: "NYSE", companyName: "Deere & Company" },
-  { symbol: "MMM", exchange: "NYSE", companyName: "3M Company" },
-  { symbol: "NKE", exchange: "NYSE", companyName: "Nike Inc." },
-  { symbol: "SBUX", exchange: "NASDAQ", companyName: "Starbucks Corporation" },
-  { symbol: "MCD", exchange: "NYSE", companyName: "McDonald's Corporation" },
-  { symbol: "NEE", exchange: "NYSE", companyName: "NextEra Energy" },
-  { symbol: "DUK", exchange: "NYSE", companyName: "Duke Energy" },
-  { symbol: "SO", exchange: "NYSE", companyName: "Southern Company" },
-  { symbol: "D", exchange: "NYSE", companyName: "Dominion Energy" },
-  { symbol: "AEP", exchange: "NYSE", companyName: "American Electric Power" },
-  { symbol: "SRE", exchange: "NYSE", companyName: "Sempra Energy" },
-  { symbol: "PLD", exchange: "NYSE", companyName: "Prologis Inc." },
-  { symbol: "AMT", exchange: "NYSE", companyName: "American Tower Corporation" },
-  { symbol: "EQIX", exchange: "NASDAQ", companyName: "Equinix Inc." },
-  { symbol: "CCI", exchange: "NYSE", companyName: "Crown Castle Inc." },
-  // AMEX ETF
-  { symbol: "SPY", exchange: "AMEX", companyName: "SPDR S&P 500 ETF" },
-  { symbol: "QQQ", exchange: "AMEX", companyName: "Invesco QQQ Trust" },
-  { symbol: "IWM", exchange: "AMEX", companyName: "iShares Russell 2000" },
-  { symbol: "DIA", exchange: "AMEX", companyName: "SPDR Dow Jones ETF" },
-  { symbol: "ARKK", exchange: "AMEX", companyName: "ARK Innovation ETF" },
-  { symbol: "SLV", exchange: "AMEX", companyName: "iShares Silver Trust" },
-  { symbol: "GLD", exchange: "AMEX", companyName: "SPDR Gold Shares" },
-  { symbol: "XLF", exchange: "AMEX", companyName: "Financial Select Sector SPDR" },
-  { symbol: "XLE", exchange: "AMEX", companyName: "Energy Select Sector SPDR" },
-  { symbol: "XLV", exchange: "AMEX", companyName: "Health Care Select Sector SPDR" },
-  { symbol: "XLK", exchange: "AMEX", companyName: "Technology Select Sector SPDR" },
-  { symbol: "XLI", exchange: "AMEX", companyName: "Industrial Select Sector SPDR" },
-  { symbol: "XLC", exchange: "AMEX", companyName: "Communication Services Select SPDR" },
-  { symbol: "XLY", exchange: "AMEX", companyName: "Consumer Discretionary Select SPDR" },
-  { symbol: "XLP", exchange: "AMEX", companyName: "Consumer Staples Select SPDR" },
-  { symbol: "XLB", exchange: "AMEX", companyName: "Materials Select Sector SPDR" },
-  { symbol: "XLRE", exchange: "AMEX", companyName: "Real Estate Select Sector SPDR" },
-  { symbol: "XLU", exchange: "AMEX", companyName: "Utilities Select Sector SPDR" },
-  { symbol: "VOO", exchange: "AMEX", companyName: "Vanguard S&P 500 ETF" },
-  { symbol: "VTI", exchange: "AMEX", companyName: "Vanguard Total Stock Market ETF" },
-  { symbol: "VEA", exchange: "AMEX", companyName: "Vanguard FTSE Developed Markets ETF" },
-  { symbol: "VWO", exchange: "AMEX", companyName: "Vanguard FTSE Emerging Markets ETF" },
-  { symbol: "BND", exchange: "AMEX", companyName: "Vanguard Total Bond Market ETF" },
-  { symbol: "AGG", exchange: "AMEX", companyName: "iShares Core US Aggregate Bond ETF" },
-  { symbol: "TLT", exchange: "AMEX", companyName: "iShares 20+ Year Treasury Bond ETF" },
-  { symbol: "HYG", exchange: "AMEX", companyName: "iShares iBoxx $ High Yield Corporate Bond ETF" },
-  { symbol: "LQD", exchange: "AMEX", companyName: "iShares iBoxx $ Investment Grade Corporate Bond ETF" },
-  { symbol: "USO", exchange: "AMEX", companyName: "United States Oil Fund" },
-  { symbol: "UNG", exchange: "AMEX", companyName: "United States Natural Gas Fund" },
-  { symbol: "DBC", exchange: "AMEX", companyName: "Invesco DB Commodity Index Tracking Fund" },
-  { symbol: "EEM", exchange: "AMEX", companyName: "iShares MSCI Emerging Markets ETF" },
-  { symbol: "IEMG", exchange: "AMEX", companyName: "iShares Core MSCI Emerging Markets ETF" },
-  { symbol: "VIG", exchange: "AMEX", companyName: "Vanguard Dividend Appreciation ETF" },
-  { symbol: "SCHD", exchange: "AMEX", companyName: "Schwab US Dividend Equity ETF" },
-  { symbol: "JEPI", exchange: "AMEX", companyName: "JPMorgan Equity Premium Income ETF" },
-  { symbol: "JEPQ", exchange: "AMEX", companyName: "JPMorgan Nasdaq Equity Premium Income ETF" },
-  { symbol: "VYM", exchange: "AMEX", companyName: "Vanguard High Dividend Yield ETF" },
-  { symbol: "HDV", exchange: "AMEX", companyName: "iShares Core High Dividend ETF" },
-  { symbol: "SPHD", exchange: "AMEX", companyName: "Invesco S&P 500 High Dividend Low Volatility ETF" },
-  { symbol: "SPKB", exchange: "AMEX", companyName: "Invesco S&P 500 KBW Bank ETF" },
-  { symbol: "SMH", exchange: "AMEX", companyName: "VanEck Semiconductor ETF" },
-  { symbol: "SOXX", exchange: "AMEX", companyName: "iShares Semiconductor ETF" },
-  { symbol: "XSD", exchange: "AMEX", companyName: "SPDR S&P Semiconductor ETF" },
-  { symbol: "KWEB", exchange: "AMEX", companyName: "KraneShares CSI China Internet ETF" },
-  { symbol: "CQQQ", exchange: "AMEX", companyName: "Invesco China Technology ETF" },
-  { symbol: "EWJ", exchange: "AMEX", companyName: "iShares MSCI Japan ETF" },
-  { symbol: "EWZ", exchange: "AMEX", companyName: "iShares MSCI Brazil Capped ETF" },
-  { symbol: "EWG", exchange: "AMEX", companyName: "iShares MSCI Germany ETF" },
-  { symbol: "EWU", exchange: "AMEX", companyName: "iShares MSCI United Kingdom ETF" },
-  { symbol: "FLOT", exchange: "AMEX", companyName: "iShares Floating Rate Bond ETF" },
-  { symbol: "SHV", exchange: "AMEX", companyName: "iShares Short Treasury Bond ETF" },
-  { symbol: "BIL", exchange: "AMEX", companyName: "SPDR Bloomberg 1-3 Month T-Bill ETF" },
-  { symbol: "SGOV", exchange: "AMEX", companyName: "iShares 0-3 Month Treasury Bond ETF" },
-];
-
 let cachedData: { ath: ATHATLRecord[]; atl: ATHATLRecord[]; lastUpdated: string } | null = null;
 let cachedDataTime = 0;
 let isScanning = false;
 let isScanning52w = false;
+
+// Per-scan diagnostic counters, logged after each scan to explain empty results.
+interface ScanStats {
+  total: number;
+  errors: number;
+  tooFewBars: number;
+  noClose: number;
+  noSignal: number;
+  signal: number;
+  errorSamples: string[];
+}
+
+function newScanStats(): ScanStats {
+  return { total: 0, errors: 0, tooFewBars: 0, noClose: 0, noSignal: 0, signal: 0, errorSamples: [] };
+}
 
 export function getUSStocks(): StockInfo[] {
   // If US_STOCKS has been populated from FMP/Wikipedia, use it
@@ -1470,6 +1306,7 @@ export async function scanAthAtl(forceRefresh = false): Promise<{ ath: ATHATLRec
   };
 
   const stocksToScan = getUSStocks();
+  const stats = newScanStats();
   console.log(`[ATH-ATL] Starting scan for ${stocksToScan.length} stocks...`);
 
   // 批量處理，每批 50 個 (increased for speed)
@@ -1480,7 +1317,7 @@ export async function scanAthAtl(forceRefresh = false): Promise<{ ath: ATHATLRec
     
     const promises = batch.map(async (stock) => {
       try {
-        const result = await scanSingleStock(stock);
+        const result = await scanSingleStock(stock, stats);
         return result;
       } catch (e) {
         console.error(`[ATH-ATL] Error scanning ${stock.symbol}:`, e);
@@ -1501,6 +1338,8 @@ export async function scanAthAtl(forceRefresh = false): Promise<{ ath: ATHATLRec
     }
   }
 
+  console.log("[ATH-ATL] Scan summary", stats);
+
   // 按漲跌幅排序
   results.ath.sort((a, b) => Math.abs(b.change_pct) - Math.abs(a.change_pct));
   results.atl.sort((a, b) => Math.abs(b.change_pct) - Math.abs(a.change_pct));
@@ -1518,19 +1357,14 @@ export async function scanAthAtl(forceRefresh = false): Promise<{ ath: ATHATLRec
 
   console.log(`[ATH-ATL] Scan complete: ${results.ath.length} ATH, ${results.atl.length} ATL`);
 
-  // 保存到檔案作為備份
-  const cachePath = path.join(DATA_DIR, "ath-atl-cache.json");
-  try {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    fs.writeFileSync(cachePath, JSON.stringify(results, null, 2));
-  } catch (e) {
-    console.error("[ATH-ATL] Failed to save cache:", e);
-  }
+  // 保存到檔案作為備份 (data dir is read-only on Vercel, falls back to /tmp)
+  writeJsonCache("ath-atl-cache.json", results, true);
 
   return results;
 }
 
-async function scanSingleStock(stock: StockInfo): Promise<ATHATLRecord | null> {
+async function scanSingleStock(stock: StockInfo, stats?: ScanStats): Promise<ATHATLRecord | null> {
+  if (stats) stats.total++;
   try {
     // 獲取過去 5 年數據足夠計算 ATH/ATL (更快)
     // Use today's date to get the latest available data from Yahoo Finance
@@ -1548,7 +1382,13 @@ async function scanSingleStock(stock: StockInfo): Promise<ATHATLRecord | null> {
 
     const hist = chart?.quotes ?? [];
 
+    if (stock.symbol === "ANT" || stock.symbol === "COST") {
+      const last = hist[hist.length - 1];
+      console.log("[ATH-ATL][debug]", stock.symbol, { bars: hist.length, lastDate: last?.date, lastHigh: last?.high, lastClose: last?.close });
+    }
+
     if (!hist || hist.length < 10) {
+      if (stats) stats.tooFewBars++;
       return null;
     }
 
@@ -1561,6 +1401,7 @@ async function scanSingleStock(stock: StockInfo): Promise<ATHATLRecord | null> {
     const previousData = hist.length >= 2 ? hist[hist.length - 2] : null;
 
     if (!latestData || !latestData.close) {
+      if (stats) stats.noClose++;
       return null;
     }
 
@@ -1583,8 +1424,11 @@ async function scanSingleStock(stock: StockInfo): Promise<ATHATLRecord | null> {
     const isATL = recentLows.some((l) => l <= atl);
 
     if (!isATH && !isATL) {
+      if (stats) stats.noSignal++;
       return null;
     }
+
+    if (stats) stats.signal++;
 
     const changePct = previousData
       ? ((latestData.close - previousData.close) / previousData.close) * 100
@@ -1660,6 +1504,12 @@ async function scanSingleStock(stock: StockInfo): Promise<ATHATLRecord | null> {
       };
     }
   } catch (e) {
+    if (stats) {
+      stats.errors++;
+      if (stats.errorSamples.length < 5) {
+        stats.errorSamples.push(`${stock.symbol}: ${String((e as any)?.message ?? e).slice(0, 200)}`);
+      }
+    }
     console.error(`[ATH-ATL] Error fetching ${stock.symbol}:`, e);
     return null;
   }
@@ -1702,6 +1552,7 @@ export async function scan52wAthAtl(forceRefresh = false): Promise<{ ath52w: ATH
 
   isScanning52w = true;
   const stocksToScan = getUSStocks();
+  const stats = newScanStats();
   console.log(`[52W] Starting scan for ${stocksToScan.length} stocks...`);
 
   // 批量處理，每批 50 個
@@ -1712,7 +1563,7 @@ export async function scan52wAthAtl(forceRefresh = false): Promise<{ ath52w: ATH
     
     const promises = batch.map(async (stock) => {
       try {
-        const result = await scanSingleStock52w(stock);
+        const result = await scanSingleStock52w(stock, stats);
         return result;
       } catch (e) {
         console.error(`[52W] Error scanning ${stock.symbol}:`, e);
@@ -1733,6 +1584,8 @@ export async function scan52wAthAtl(forceRefresh = false): Promise<{ ath52w: ATH
     }
   }
 
+  console.log("[52W] Scan summary", stats);
+
   // 按漲跌幅排序
   results.ath52w.sort((a, b) => Math.abs(b.change_pct) - Math.abs(a.change_pct));
   results.atl52w.sort((a, b) => Math.abs(b.change_pct) - Math.abs(a.change_pct));
@@ -1748,19 +1601,14 @@ export async function scan52wAthAtl(forceRefresh = false): Promise<{ ath52w: ATH
   isScanning52w = false;
   console.log(`[52W] Scan complete: ${results.ath52w.length} 52W ATH, ${results.atl52w.length} 52W ATL`);
 
-  // Save to file cache
-  const cachePath = path.join(DATA_DIR, "52w-cache.json");
-  try {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    fs.writeFileSync(cachePath, JSON.stringify({ ...results, cachedAt: cached52wDataTime }, null, 2));
-  } catch (e) {
-    console.error("[52W] Failed to save cache:", e);
-  }
+  // Save to file cache (data dir is read-only on Vercel, falls back to /tmp)
+  writeJsonCache("52w-cache.json", { ...results, cachedAt: cached52wDataTime }, true);
 
   return results;
 }
 
-async function scanSingleStock52w(stock: StockInfo): Promise<ATHATLRecord | null> {
+async function scanSingleStock52w(stock: StockInfo, stats?: ScanStats): Promise<ATHATLRecord | null> {
+  if (stats) stats.total++;
   try {
     // 獲取過去2年的數據以確保涵蓋52週
     // Use today's date to get the latest available data from Yahoo Finance
@@ -1779,6 +1627,7 @@ async function scanSingleStock52w(stock: StockInfo): Promise<ATHATLRecord | null
     const hist = chart?.quotes ?? [];
 
     if (!hist || hist.length < 50) {
+      if (stats) stats.tooFewBars++;
       return null;
     }
 
@@ -1788,6 +1637,7 @@ async function scanSingleStock52w(stock: StockInfo): Promise<ATHATLRecord | null
     // 取得過去52週（約252個交易日）的數據
     const last252Days = hist.slice(-252);
     if (last252Days.length < 50) {
+      if (stats) stats.tooFewBars++;
       return null;
     }
 
@@ -1795,6 +1645,7 @@ async function scanSingleStock52w(stock: StockInfo): Promise<ATHATLRecord | null
     const previousData = hist.length >= 2 ? hist[hist.length - 2] : null;
 
     if (!latestData || !latestData.close) {
+      if (stats) stats.noClose++;
       return null;
     }
 
@@ -1817,8 +1668,11 @@ async function scanSingleStock52w(stock: StockInfo): Promise<ATHATLRecord | null
     const is52wATL = recentLows.some((l) => l <= low52w);
 
     if (!is52wATH && !is52wATL) {
+      if (stats) stats.noSignal++;
       return null;
     }
+
+    if (stats) stats.signal++;
 
     const changePct = previousData
       ? ((latestData.close - previousData.close) / previousData.close) * 100
@@ -1894,6 +1748,12 @@ async function scanSingleStock52w(stock: StockInfo): Promise<ATHATLRecord | null
       };
     }
   } catch (e) {
+    if (stats) {
+      stats.errors++;
+      if (stats.errorSamples.length < 5) {
+        stats.errorSamples.push(`${stock.symbol}: ${String((e as any)?.message ?? e).slice(0, 200)}`);
+      }
+    }
     console.error(`[52W] Error fetching ${stock.symbol}:`, e);
     return null;
   }
